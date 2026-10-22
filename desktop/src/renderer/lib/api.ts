@@ -216,6 +216,8 @@ function isPublicPath(path: string, method: string): boolean {
   if (path === '/health' || path === '/version') return true
   if (path === '/operators' && (method === 'GET' || method === 'POST')) return true
   if (path === '/operators/login' && method === 'POST') return true
+  // Password recovery — no active session needed.
+  if (/^\/operators\/\d+\/reset-passphrase$/.test(path) && method === 'POST') return true
   return false
 }
 
@@ -298,6 +300,19 @@ export const api = {
   ) =>
     request<Operator>(`/operators/${id}`, {
       method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  // Reset passphrase using Developer Reset Key (no active session needed).
+  // The reset_key is baked into the backend build via XAUTOPOST_RESET_KEY env var.
+  resetPassphrase: (id: number, data: { reset_key: string; new_passphrase: string }) =>
+    request<void>(`/operators/${id}/reset-passphrase`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  // Change passphrase when the user knows their current one (used from Settings).
+  changePassphrase: (id: number, data: { old_passphrase: string; new_passphrase: string }) =>
+    request<void>(`/operators/${id}/change-passphrase`, {
+      method: 'POST',
       body: JSON.stringify(data),
     }),
 

@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_operator
+from app.core.config import settings
 from app.core.passwords import hash_password, verify_password
 from app.db.database import get_db
 from app.db.models import Operator
@@ -110,3 +111,53 @@ def update_operator(
     if "rotation_interval_seconds" in data or "parallel_posts" in data:
         scheduler.refresh_operator(op.id)
     return op
+
+
+class ChangePassphraseIn(BaseModel):
+    old_passphrase: str
+    new_passphrase: str = Field(min_length=4, max_length=128)
+
+
+@router.post("/{operator_id}/change-passphrase", status_code=status.HTTP_204_NO_CONTENT)
+def change_passphrase(
+    operator_id: int,
+    payload: ChangePassphraseIn,
+    op: Annotated[Operator, Depends(get_current_operator)],
+    db: Annotated[Session, Depends(get_db)],
+) -> None:
+    """เปลี่ยนรหัสผ่านโดยรู้รหัสเดิม (ใช้จากหน้า Settings หลัง login แล้ว)"""
+    if op.id != operator_id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "ไม่สามารถแก้ไขโปรไฟล์ของคนอื่น")
+    if not verify_password(op.passphrase_hash, payload.old_passphrase):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "รหัสผ่านเดิมไม่ถูกต้อง")
+    op.passphrase_hash = hash_password(payload.new_passphrase)
+    db.commit()
+
+
+class ResetPassphraseIn(BaseModel):
+    reset_key: str
+    new_passphrase: str = Field(min_length=4, max_length=128)
+
+
+@router.post("/{operator_id}/reset-passphrase", status_code=status.HTTP_204_NO_CONTENT)
+def reset_passphrase(
+    operator_id: int,
+    payload: ResetPassphraseIn,
+    db: Annotated[Session, Depends(get_db)],
+) -> None:
+    """รีเซ็ตรหัสผ่านด้วย Developer Reset Key — ไม่ต้องรู้รหัสเดิม
+    ใช้เมื่อลูกค้าลืมรหัส developer แชร์ reset_key ให้ลูกค้า
+    """
+    # Feature disabled if reset_key not configured in this build.
+    if not settings.reset_key:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "ฟีเจอร์ reset ไม่ได้เปิดใช้งานใน build นี้",
+        )
+    if payload.reset_key != settings.reset_key:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Reset Key ไม่ถูกต้อง")
+    op = db.get(Operator, operator_id)
+    if op is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "ไม่พบโปรไฟล์")
+    op.passphrase_hash = hash_password(payload.new_passphrase)
+    db.commit()
