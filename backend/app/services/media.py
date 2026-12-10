@@ -172,7 +172,7 @@ def remove_operator_dir(operator_id: int) -> None:
 # `[media:N]` or `[media:N|M|...]` token, where N, M are asset ids.
 # For multiple ids separated by `|`, one will be picked at random.
 # Special token `[media:random]` will pick a random asset from the operator's pool.
-_MEDIA_TOKEN = re.compile(r"\[media:([0-9\|]+|random)\]", re.IGNORECASE)
+_MEDIA_TOKEN = re.compile(r"\[media:(\d+(?:\|\d+)*|random)\]", re.IGNORECASE)
 
 
 def extract_media_tokens(text: str) -> tuple[str, list[int], bool]:

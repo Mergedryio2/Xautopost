@@ -24,12 +24,13 @@ from datetime import datetime
 from typing import Any
 
 from playwright.async_api import Page, async_playwright
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.crypto import get_crypto
 from app.db.database import SessionLocal
 from app.db.models import Proxy, TweetIndex, XAccount
 from app.db.utils import utcnow
+from app.services import x_ui
 
 log = logging.getLogger(__name__)
 
@@ -219,6 +220,25 @@ def _set_account_scan_status(
         db.commit()
 
 
+def _set_account_handle(account_id: int, handle: str) -> None:
+    with SessionLocal() as db:
+        acc = db.get(XAccount, account_id)
+        if acc is None:
+            return
+        dup = db.scalars(
+            select(XAccount.id).where(
+                XAccount.operator_id == acc.operator_id,
+                XAccount.id != account_id,
+                func.lower(XAccount.handle) == handle.lower(),
+            )
+        ).first()
+        if dup is not None:
+            log.warning("scan %s: handle %s already on account %s; not renaming", account_id, handle, dup)
+            return
+        acc.handle = handle
+        db.commit()
+
+
 async def _scan_account(task: ScanTask) -> int:
     state, proxy_kwargs, handle = _load_account(task.account_id)
     if state is None or not handle:
@@ -234,29 +254,76 @@ async def _scan_account(task: ScanTask) -> int:
         if proxy_kwargs:
             launch_kwargs["proxy"] = proxy_kwargs
 
-        try:
-            browser = await pw.chromium.launch(channel="chrome", **launch_kwargs)
-        except Exception:  # noqa: BLE001
-            browser = await pw.chromium.launch(**launch_kwargs)
-
-        try:
-            context = await browser.new_context(storage_state=state)
-            await context.add_init_script(
+        async def _launch(headless: bool) -> tuple[Any, Any]:
+            kw = dict(launch_kwargs)
+            kw["headless"] = headless
+            try:
+                b = await pw.chromium.launch(channel="chrome", **kw)
+            except Exception:  # noqa: BLE001
+                b = await pw.chromium.launch(**kw)
+            c = await b.new_context(storage_state=state)
+            await c.add_init_script(
                 "Object.defineProperty(navigator, 'webdriver', "
                 "{ get: () => undefined })"
             )
-            page = await context.new_page()
+            return b, await c.new_page()
 
-            await page.goto(
-                f"https://x.com/{handle_lower}",
-                wait_until="domcontentloaded",
-                timeout=30_000,
+        browser, page = await _launch(bool(launch_kwargs.get("headless", True)))
+        visible_retry_done = not bool(launch_kwargs.get("headless", True))
+
+        async def _goto(url: str) -> None:
+            """Load a page, falling back to a visible window exactly once.
+
+            X now answers a headless Chrome navigation with an HTTP error page
+            for some sessions (net::ERR_HTTP_RESPONSE_CODE_FAILURE) while a
+            visible window loads fine — relaunch instead of failing the scan."""
+            nonlocal browser, page, visible_retry_done
+            try:
+                await page.goto(
+                    url, wait_until="domcontentloaded", timeout=30_000
+                )
+                return
+            except Exception:  # noqa: BLE001
+                if visible_retry_done:
+                    raise
+            log.info(
+                "scan %s: headless load failed, retrying visible",
+                task.account_id,
             )
+            try:
+                await browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            browser, page = await _launch(headless=False)
+            visible_retry_done = True
+            await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+
+        try:
+            # A placeholder handle (@unknown_ab12cd34) was saved before the
+            # login flow could read the new UI, so the profile URL pointed at an
+            # account that doesn't exist and every scan came back "empty".
+            # Resolve the real handle from the signed-in page chrome first.
+            if handle_lower.startswith("unknown_"):
+                await _goto("https://x.com/home")
+                live = await x_ui.detect_handle(page)
+                if live:
+                    handle_lower = live.lstrip("@").lower()
+                    _set_account_handle(task.account_id, live)
+            await _goto(f"https://x.com/{handle_lower}")
 
             # Bail loudly if the session expired — re-scan would just shadow
             # all tweets as 'deleted' since we'd index zero rows.
-            first_article = page.locator('article[data-testid="tweet"]').first
-            nav = page.locator('[data-testid="SideNav_NewTweet_Button"]')
+            # X's 2026 redesign dropped `data-testid="tweet"` from timeline
+            # articles; a bare <article> is the container now. Keep the old
+            # testid first so this still works if X restores it.
+            first_article = page.locator(
+                'article[data-testid="tweet"], article'
+            ).first
+            # "Logged in?" is asked through the shared bank of authenticated
+            # markers, not a single testid — X hides the side-nav Post button
+            # on collapsed/responsive layouts while the session is perfectly
+            # valid, which used to raise a bogus "session expired" here.
+            login_markers = page.locator(x_ui.LOGIN_COMBINED_SELECTOR)
             timeline_ok = False
             for attempt in range(2):
                 try:
@@ -266,9 +333,9 @@ async def _scan_account(task: ScanTask) -> int:
                 except Exception:  # noqa: BLE001
                     pass
                 # Could be login wall, empty profile, a transient "Something
-                # went wrong" or a layout change. The SideNav button
-                # distinguishes login state from the rest.
-                if not await nav.count():
+                # went wrong" or a layout change. The login markers
+                # distinguish login state from the rest.
+                if not await login_markers.count():
                     raise RuntimeError(
                         "session หมดอายุหรือ X เปลี่ยน layout — "
                         "ลอง login บัญชีนี้ใหม่อีกครั้ง"
@@ -372,7 +439,12 @@ _EXTRACT_JS = """
   const idRe = /^\\/([^\\/]+)\\/status\\/(\\d+)/;
   const pinRe = /pinned|ปักหมุด/i;
   const replyRe = /replying to|กำลังตอบกลับ/i;
-  for (const art of document.querySelectorAll('article[data-testid="tweet"]')) {
+  // `article[data-testid="tweet"]` is the pre-2026 shape; the redesign renders a
+  // bare <article>. Listing both keeps the old markup working too.
+  const arts = document.querySelectorAll(
+    'article[data-testid="tweet"], article'
+  );
+  for (const art of arts) {
     // Promoted posts sit in the timeline too; never ours.
     if (art.querySelector('div[data-testid="placementTracking"]')) continue;
     const link = art.querySelector('a[href*="/status/"]');
@@ -396,7 +468,11 @@ _EXTRACT_JS = """
       is_pinned: isPinned,
       is_retweet: isRetweet,
       is_reply: replyRe.test(art.innerText || ''),
-      text_preview: textEl ? (textEl.innerText || '').slice(0, 500) : null,
+      // No tweetText in the new markup — fall back to the article text so the
+      // preview column is still populated (author/handle noise included).
+      text_preview: textEl
+        ? (textEl.innerText || '').slice(0, 500)
+        : (art.innerText || '').trim().slice(0, 500) || null,
       has_media: !!art.querySelector(
         '[data-testid="tweetPhoto"], video, [data-testid="card.wrapper"]'
       ),
@@ -567,8 +643,21 @@ def _commit_scan_result(
             partial = True
 
         if not partial:
+            # Only rows newer than the oldest non-pinned post we actually
+            # saw are evidence of deletion; older ones were simply past the
+            # scroll depth X served this time.
+            seen_dates = [
+                d["posted_at"].replace(tzinfo=None)
+                for tid, d in seen.items()
+                if tid in fresh_ids and not d.get("is_pinned") and d.get("posted_at")
+            ]
+            floor = min(seen_dates) if seen_dates else None
             for tid, row in by_id.items():
                 if row.source == "manual":
+                    continue
+                if floor is None or row.posted_at is None:
+                    continue
+                if row.posted_at.replace(tzinfo=None) < floor:
                     continue
                 if tid not in fresh_ids and row.deleted_at is None:
                     row.deleted_at = now

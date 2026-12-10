@@ -5,12 +5,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select, delete
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_operator
 from app.db.database import get_db
 from app.db.models import Operator, PostLog, XAccount
+from app.db.utils import now_local
 
 router = APIRouter(prefix="/logs", tags=["logs"])
 
@@ -68,7 +69,16 @@ def clear_logs(
     if not operator_account_ids:
         return {"ok": True, "deleted": 0}
 
-    stmt = delete(PostLog).where(PostLog.x_account_id.in_(operator_account_ids))
+    # Keep today's successes (daily-limit count) and every successful reply
+    # (already-replied dedupe); everything else is clearable.
+    today_start = now_local().replace(hour=0, minute=0, second=0, microsecond=0)
+    stmt = delete(PostLog).where(
+        PostLog.x_account_id.in_(operator_account_ids),
+        or_(
+            PostLog.status != "success",
+            PostLog.reply_to_tweet_id.is_(None) & (PostLog.timestamp < today_start),
+        ),
+    )
     result = db.execute(stmt)
     db.commit()
     

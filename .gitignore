@@ -43,5 +43,12 @@ Thumbs.db
 error-log-*.md
 run.log
 
+# diagnose_x.py output (screenshots + composer HTML of a live account)
+backend/diagnostics/
+
 # Orphan package-lock at repo root (no root package.json after Next.js removal)
 /package-lock.json
+
+# Local scratch scripts
+backend/Autopost.py
+backend/autopost_proxy.py

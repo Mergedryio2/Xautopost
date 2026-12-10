@@ -3,7 +3,7 @@
  * Cross-platform helper to invoke PyInstaller on the backend.
  *
  * Resolution order for the pyinstaller binary:
- *   1) backend/.venv/{Scripts,bin}/pyinstaller   (local dev)
+ *   1) backend/.venv or repo-root .venv pyinstaller (local dev)
  *   2) `pyinstaller` from PATH                   (CI / global install)
  *
  * Environment variables forwarded to PyInstaller / the bundled backend:
@@ -19,10 +19,14 @@ const { join, resolve } = require('path')
 const root = resolve(__dirname, '..', '..')
 const backendDir = join(root, 'backend')
 const isWin = process.platform === 'win32'
-const venvBin = join(backendDir, '.venv', isWin ? 'Scripts' : 'bin')
-const venvPyinstaller = join(venvBin, isWin ? 'pyinstaller.exe' : 'pyinstaller')
+// backend/.venv first, then a repo-root .venv
+// Run it as `python -m PyInstaller` — a venv that was moved keeps a stale
+// shebang in bin/pyinstaller, but its python binary still works.
+const venvPython = [backendDir, root]
+  .map((d) => join(d, '.venv', isWin ? 'Scripts' : 'bin', isWin ? 'python.exe' : 'python'))
+  .find((p) => existsSync(p))
 
-const cmd = existsSync(venvPyinstaller) ? venvPyinstaller : 'pyinstaller'
+const cmd = venvPython ? `"${venvPython}" -m PyInstaller` : 'pyinstaller'
 console.log(`[build-backend] using: ${cmd}`)
 
 // Forward XAUTOPOST_RESET_KEY to the PyInstaller subprocess so pydantic-settings
@@ -34,7 +38,7 @@ if (process.env.XAUTOPOST_RESET_KEY) {
 }
 
 try {
-  execSync(`"${cmd}" build.spec --clean --noconfirm`, {
+  execSync(`${cmd} build.spec --clean --noconfirm`, {
     cwd: backendDir,
     stdio: 'inherit',
     env: { ...process.env },

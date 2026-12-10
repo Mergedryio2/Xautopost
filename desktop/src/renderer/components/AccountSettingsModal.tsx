@@ -92,8 +92,10 @@ export function AccountSettingsModal({
   // Backward-compat: old DB values stored as hours (0–23); convert to minutes.
   const rawStart = account.active_hours_start
   const rawEnd = account.active_hours_end
-  const initStart = rawStart <= 23 ? rawStart * 60 : rawStart
-  const initEnd   = rawEnd   <= 23 ? rawEnd   * 60 : rawEnd
+  // Legacy hour units only when BOTH fit in 0–23 (same rule as backend).
+  const legacy = rawStart <= 23 && rawEnd <= 23
+  const initStart = legacy ? rawStart * 60 : rawStart
+  const initEnd   = legacy ? rawEnd   * 60 : rawEnd
 
   const [minStart, setMinStart] = useState(initStart)
   const [minEnd,   setMinEnd]   = useState(initEnd)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import platform
 import random
 import subprocess
@@ -59,6 +60,11 @@ _busy_slots_by_operator: dict[int, set[int]] = {}
 
 # (account_id, prompt_id) -> next manual candidate index
 _manual_index_tracker: dict[tuple[int, int], int] = {}
+
+# (account_id, slot_kind) -> (last_run_at, min_s, max_s, target_s): target_s is
+# drawn in [min_s, max_s] and re-rolled only when last_run_at or the bounds
+# change, so the random gap stays stable between ticks instead of being re-drawn.
+_next_interval: dict[tuple[int, str], tuple[datetime | None, int, int, float]] = {}
 
 # Event loop the scheduler runs on, captured in start(). API routes are
 # sync (threadpool) so they have no running loop of their own; closing a
@@ -130,8 +136,11 @@ def _slot_position(slot_idx: int, total_slots: int) -> tuple[int, int, int, int]
         cols, rows = 3, 1
     elif total_slots == 4:
         cols, rows = 2, 2
-    else:  # 5 or 6 — both use a 3x2 grid; cap=5 just leaves slot index 5 unused
+    elif total_slots <= 6:  # 5 or 6 — both use a 3x2 grid; cap=5 just leaves slot index 5 unused
         cols, rows = 3, 2
+    else:
+        cols = math.ceil(math.sqrt(total_slots))
+        rows = math.ceil(total_slots / cols)
 
     cell_w = (_SCREEN_W - _TILE_MARGIN * (cols + 1)) // cols
     cell_h = (_SCREEN_H_USABLE - _TILE_MARGIN * (rows + 1)) // rows
@@ -400,6 +409,10 @@ class RotationScheduler:
                     or acc.proxy_id in proxy_picked_this_tick
                 ):
                     continue
+                # Any slot of this account still running? Never drive the
+                # same X account from two browsers at once.
+                if is_posting(acc.id):
+                    continue
                 if not _in_active_window(
                     now, acc.active_hours_start, acc.active_hours_end
                 ):
@@ -451,12 +464,14 @@ class RotationScheduler:
                         break
                     if prompt_id is None:
                         continue
-                    if (acc.id, slot_kind) in _currently_posting:
-                        continue
                     if last_run_at is not None:
-                        target_seconds = random.uniform(
-                            acc.min_interval_seconds, acc.max_interval_seconds
-                        )
+                        key = (acc.id, slot_kind)
+                        bounds = (acc.min_interval_seconds, acc.max_interval_seconds)
+                        c = _next_interval.get(key)
+                        if c is None or c[0] != last_run_at or c[1:3] != bounds:
+                            c = (last_run_at, *bounds, random.uniform(*bounds))
+                            _next_interval[key] = c
+                        target_seconds = c[3]
                         elapsed_seconds = (now - last_run_at).total_seconds()
                         if elapsed_seconds < target_seconds:
                             continue
@@ -734,6 +749,19 @@ class RotationScheduler:
                 "%s task failed for account %s", slot_kind, account_id
             )
         finally:
+            # Stamp the attempt regardless of outcome so a failing/skipped
+            # job waits a full interval instead of retrying every tick.
+            try:
+                with SessionLocal() as db:
+                    acc = db.get(XAccount, account_id)
+                    if acc is not None:
+                        if slot_kind == "reply":
+                            acc.reply_last_run_at = utcnow()
+                        else:
+                            acc.last_post_at = utcnow()
+                        db.commit()
+            except Exception:  # noqa: BLE001
+                log.exception("failed to stamp attempt for account %s", account_id)
             _currently_posting.discard((account_id, slot_kind))
             remaining = _in_flight_by_operator.get(operator_id, 0) - 1
             if remaining <= 0:
@@ -919,6 +947,16 @@ def _close_reply_session_soon(account_id: int) -> None:
 
 def _log_skip(account_id: int, reason: str) -> None:
     with SessionLocal() as db:
+        if db.get(XAccount, account_id) is None:
+            return
+        last = db.scalars(
+            select(PostLog)
+            .where(PostLog.x_account_id == account_id)
+            .order_by(PostLog.id.desc())
+            .limit(1)
+        ).first()
+        if last is not None and last.status == "skipped" and last.detail == reason:
+            return
         row = PostLog(
             x_account_id=account_id,
             status="skipped",

@@ -56,6 +56,9 @@ export function TweetPickerModal({
   const [hasMore, setHasMore] = useState(false)
   const [offset, setOffset] = useState(0)
   const pollRef = useRef<number | null>(null)
+  // Bumped after starting a scan so the poll effect restarts — the poll
+  // stops itself once a scan is idle, so a new scan needs a fresh one.
+  const [pollKick, setPollKick] = useState(0)
   const accountId = account?.id ?? null
 
   // Debounce the search so we don't fire a request per keystroke. 250ms is
@@ -160,13 +163,14 @@ export function TweetPickerModal({
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, accountId])
+  }, [open, accountId, pollKick])
 
   async function onScan() {
     if (accountId === null) return
     try {
       const s = await api.scanTweets(accountId)
       setScanStatus(s)
+      setPollKick((k) => k + 1)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     }

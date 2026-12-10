@@ -998,18 +998,14 @@ function PromptForm({
                     type="checkbox"
                     checked={form.enabled}
                     onChange={e => {
-                      const next = [...manualForms]
-                      next[idx].enabled = e.target.checked
-                      setManualForms(next)
+                      setManualForms(manualForms.map((f, i) => i === idx ? { ...f, enabled: e.target.checked } : f))
                     }}
                     style={{ marginTop: 8 }}
                   />
                   <textarea
                     value={form.text}
                     onChange={e => {
-                      const next = [...manualForms]
-                      next[idx].text = e.target.value
-                      setManualForms(next)
+                      setManualForms(manualForms.map((f, i) => i === idx ? { ...f, text: e.target.value } : f))
                     }}
                     onFocus={() => setFocusedFormIndex(idx)}
                     rows={3}
@@ -1168,18 +1164,14 @@ function PromptForm({
                   type="checkbox"
                   checked={form.enabled}
                   onChange={e => {
-                    const next = [...manualForms]
-                    next[idx].enabled = e.target.checked
-                    setManualForms(next)
+                    setManualForms(manualForms.map((f, i) => i === idx ? { ...f, enabled: e.target.checked } : f))
                   }}
                   style={{ marginTop: 8 }}
                 />
                 <textarea
                   value={form.text}
                   onChange={e => {
-                    const next = [...manualForms]
-                    next[idx].text = e.target.value
-                    setManualForms(next)
+                    setManualForms(manualForms.map((f, i) => i === idx ? { ...f, text: e.target.value } : f))
                   }}
                   onFocus={() => setFocusedFormIndex(idx)}
                   rows={3}

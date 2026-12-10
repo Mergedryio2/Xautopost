@@ -123,3 +123,47 @@ drifting toward generic SaaS aesthetics. They're consumed by the
 - Operator passphrases are hashed with Argon2 before storage
 - The repo's `.gitignore` excludes `*.db`, `*.sqlite`, `.env`, and the
   Playwright profile directories
+
+## When posting breaks after an X update
+
+X renames its DOM hooks (`data-testid`) and reshuffles the composer every few
+months. All of that knowledge is isolated in
+`backend/app/services/x_ui.py` as ordered *banks* of selectors, and the poster
+degrades instead of failing:
+
+| Step | First choice | Fallbacks |
+|---|---|---|
+| Session check | any authenticated marker (account switcher, side-nav, tab bar) | — |
+| Open composer | side-nav Post button | floating action button → `/compose/post` link → navigate to `https://x.com/compose/post` |
+| Find editor | `tweetTextarea_0` | `textarea[aria-multiline="true"]` (new "xds" composer) → any `textarea` → `div[role="textbox"][contenteditable="true"]` |
+| Find Post button | `tweetButton` / `tweetButtonInline` | any button *inside the composer container* named Post/โพสต์/ตอบกลับ/… |
+| Send | Ctrl/Cmd+Enter (rich-text editors only) | real click → in-page `el.click()` |
+| Attach media | `fileInput` | `input[type="file"]`, then verify a new media preview appeared |
+
+Two details matter for the current UI. X's new composer is a plain `<textarea>`,
+so the keyboard shortcut is skipped there — Ctrl/Cmd+Enter only inserts a
+newline and would look like a successful send. And the send button lives inside
+the composer (<form> for a reply, `[role="dialog"]` for a new post), so the
+button is resolved from that container first: on a status page the "Follow"
+button shares the same primary-button styling and a page-wide search would click
+it instead.
+
+The reply flow parks a persistent browser on the target post, so the "reply
+editor testid moved" failure also lands in one place.
+
+To find out what X changed on a real account, run the read-only probe:
+
+```bash
+cd backend
+../.venv/bin/python scripts/diagnose_x.py --account-id 4          # add --headless to hide the window
+../.venv/bin/python scripts/diagnose_x.py --account-id 4 --type-check
+```
+
+Without `--account-id` it lists the accounts it could use. `--type-check` types
+a marker into the composer, confirms the text is readable and that the send
+button ends up *enabled*, then clears the draft — it never clicks Post.
+
+It writes `backend/diagnostics/x-<timestamp>/` with `report.txt`,
+`composer.png` and `composer.html` — one `OK`/`MISS` line per selector. Update
+the matching bank in `x_ui.py` from that report; no other file needs to change.
+

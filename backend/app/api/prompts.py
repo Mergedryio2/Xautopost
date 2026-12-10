@@ -6,13 +6,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_operator
 from app.core.crypto import get_crypto
 from app.db.database import get_db
-from app.db.models import ApiKey, Operator, Prompt
+from app.db.models import ApiKey, MediaAsset, Operator, Prompt
 from app.services.ai import generate_content
 from app.services.manual import apply_decoration, split_manual
 from app.services.media import extract_media_tokens
@@ -205,7 +205,16 @@ async def generate_from_prompt(
                 "ยังไม่มีข้อความให้สุ่มเลือก · เปิดแก้ไขสไตล์แล้วใส่ข้อความก่อนนะคะ",
             )
         picked = random.choice(candidates)
-        text, media_ids = extract_media_tokens(picked)
+        text, media_ids, has_random = extract_media_tokens(picked)
+        if has_random:
+            rid = db.scalar(
+                select(MediaAsset.id)
+                .where(MediaAsset.operator_id == op.id)
+                .order_by(func.random())
+                .limit(1)
+            )
+            if rid is not None:
+                media_ids.append(rid)
         text = apply_decoration(
             text,
             with_emoji=p.decorate_emoji,

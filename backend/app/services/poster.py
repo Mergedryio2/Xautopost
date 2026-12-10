@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import platform
 import random
 import re
 from dataclasses import dataclass
@@ -18,21 +17,19 @@ from playwright.async_api import (
     async_playwright,
 )
 
-
 from app.core.crypto import get_crypto
 from app.db.database import SessionLocal
 from app.db.models import PostLog, Proxy, XAccount
 from app.db.utils import utcnow
+from app.services import x_ui
 
 log = logging.getLogger(__name__)
 
-# X's built-in keyboard shortcut for sending the composed tweet. We dispatch
-# via this rather than clicking the Post button because X overlays a
-# pointer-event-blocking <div data-testid="mask"> during the composer's open
-# animation, which causes any locator.click() to time out (the click waits
-# for pointer events to reach the target and the mask intercepts them).
-# Keyboard input goes through a different pipeline — no overlay check.
-_POST_HOTKEY = "Meta+Enter" if platform.system() == "Darwin" else "Control+Enter"
+# All DOM knowledge (compose button, editor, Post button, file input, the
+# Ctrl/Cmd+Enter shortcut) lives in app/services/x_ui.py. X renames these
+# testids regularly, so poster.py never hard-codes one — it asks x_ui to
+# resolve whatever X is rendering right now, and x_ui falls back to generic
+# shapes and to navigating /compose/post directly.
 
 
 
@@ -327,7 +324,9 @@ async def _type_with_hashtag_parsing(page: Any, content: str) -> None:
         elif in_hashtag and not (char.isalnum() or char == '_'):
             # Non-word char ends the hashtag — close autocomplete first
             # so X seals the token before we type the next character.
-            await page.keyboard.press("Escape")
+            # Guarded: Escape with no popup open would close the new
+            # textarea-based composer outright.
+            await x_ui.dismiss_autocomplete(page)
             in_hashtag = False
 
         await page.keyboard.type(char, delay=0)
@@ -348,7 +347,7 @@ async def _type_with_hashtag_parsing(page: Any, content: str) -> None:
     # If content ends with a hashtag, close the autocomplete popup
     # so the token is committed before submission.
     if in_hashtag:
-        await page.keyboard.press("Escape")
+        await x_ui.dismiss_autocomplete(page)
 
 
 async def _paste_content(page: Any, content: str) -> None:
@@ -371,6 +370,21 @@ async def _paste_content(page: Any, content: str) -> None:
     verified against the hashtag-feed issue the typing path was built to
     fix, so compare the two modes in practice before relying on paste for
     hashtag-heavy content."""
+    # The new "xds" composer is a real <textarea>. An untrusted ClipboardEvent
+    # has no default action there, so the text would never appear. CDP's
+    # insertText (keyboard.insert_text) writes the value and fires the input
+    # event React listens to — still no OS clipboard, still per-browser.
+    try:
+        tag = await page.evaluate(
+            "() => (document.activeElement && "
+            "document.activeElement.tagName || '').toLowerCase()"
+        )
+    except Exception:  # noqa: BLE001
+        tag = ""
+    if tag in ("textarea", "input"):
+        await page.keyboard.insert_text(content)
+        return
+
     await page.evaluate(
         """(text) => {
             const el = document.activeElement;
@@ -541,6 +555,9 @@ def _write_log(
     reply_to_tweet_id: str | None = None,
 ) -> None:
     with SessionLocal() as db:
+        acc = db.get(XAccount, account_id)
+        if acc is None:
+            return
         row = PostLog(
             x_account_id=account_id,
             content=content,
@@ -550,17 +567,15 @@ def _write_log(
         )
         db.add(row)
         if result.ok:
-            acc = db.get(XAccount, account_id)
-            if acc is not None:
-                now_ts = utcnow()
-                # Independent timestamps per slot so the scheduler can run
-                # both the post and reply rotations without one's cadence
-                # bumping the other's "last run" gate. UI computes max
-                # client-side for the "last activity" display.
-                if reply_to_tweet_id is not None:
-                    acc.reply_last_run_at = now_ts
-                else:
-                    acc.last_post_at = now_ts
+            now_ts = utcnow()
+            # Independent timestamps per slot so the scheduler can run
+            # both the post and reply rotations without one's cadence
+            # bumping the other's "last run" gate. UI computes max
+            # client-side for the "last activity" display.
+            if reply_to_tweet_id is not None:
+                acc.reply_last_run_at = now_ts
+            else:
+                acc.last_post_at = now_ts
         db.commit()
 
 
@@ -618,19 +633,21 @@ async def _do_post(
                 await context.add_init_script(_make_stealth_script())
                 page = await context.new_page()
 
-                # Verify session is alive — wait for the SideNav New Post button
+                # Session gate. The old check required
+                # `SideNav_NewTweet_Button`, which X hides on the responsive
+                # layout used at the narrow tile widths the parallel scheduler
+                # runs — a perfectly valid session got reported as expired.
+                # Any of x_ui's authenticated markers counts now.
                 await page.goto(
                     "https://x.com/home", wait_until="domcontentloaded"
                 )
-                nav_button = page.locator(
-                    '[data-testid="SideNav_NewTweet_Button"]'
-                ).first
-                try:
-                    await nav_button.wait_for(timeout=15_000)
-                except Exception:  # noqa: BLE001
+                if not await x_ui.wait_for_logged_in(page, timeout_ms=15_000):
                     return PostResult(
                         ok=False,
-                        error="session หมดอายุ — ลบบัญชีนี้แล้วเพิ่มใหม่ค่ะ",
+                        error=(
+                            "session หมดอายุ — ลบบัญชีนี้แล้วเพิ่มใหม่ค่ะ "
+                            f"(URL: {page.url})"
+                        ),
                     )
 
                 # --- Warm-up phase (Scroll feed ~2 seconds) ---
@@ -645,56 +662,70 @@ async def _do_post(
                     pass
                 # ----------------------------------------------
 
-                # Open composer modal (more reliable than navigating to /compose/post)
-                await nav_button.click()
+                # Open the composer. x_ui clicks whichever trigger X renders
+                # (side nav, floating action button, /compose/post link) and —
+                # when the click fails or the button no longer exists — just
+                # navigates to /compose/post. That navigation is why a renamed
+                # Post button can no longer take the whole flow down.
+                composer_err = await x_ui.open_composer(page)
+                if composer_err:
+                    return PostResult(ok=False, error=composer_err)
 
-                editor = page.locator(
-                    '[data-testid="tweetTextarea_0"], [data-testid="tweetTextarea_0RichTextInputContainer"]'
-                ).first
-                # See _do_reply: read text from the contenteditable, not the
-                # container, so the locale-specific placeholder never counts
-                # as "content".
-                textarea = page.locator('[data-testid="tweetTextarea_0"]').first
-                try:
-                    await editor.wait_for(timeout=20_000)
-                except Exception:  # noqa: BLE001
+                editor = await x_ui.find_editor(page, timeout_ms=15_000)
+                if editor is None:
                     return PostResult(
                         ok=False,
                         error=(
                             f"หา editor ไม่เจอ (URL: {page.url}) — "
-                            "อาจมี dialog อื่นเปิดอยู่ หรือ X เปลี่ยน layout"
+                            "X อาจเปลี่ยนหน้าจอเขียนโพสต์ · "
+                            "รัน `python scripts/diagnose_x.py` "
+                            "เพื่อดู selector ที่ยังใช้ได้"
                         ),
                     )
 
-                # editor.wait_for fires the moment the element is in the DOM,
-                # which is BEFORE X's composer slide-in animation completes.
-                # If we focus + type immediately, the operator sees text
-                # appearing while the modal is still mid-animation — looks
-                # janky and sometimes the focus lands wrong because the
-                # animated transform isn't settled yet. Pause for a beat so
-                # the visible sequence reads cleanly: modal slides in →
-                # cursor focuses → text types out.
+                # find_editor returns as soon as the element is visible, which
+                # is BEFORE X's composer slide-in animation completes. Pausing
+                # a beat keeps the visible sequence clean (modal slides in →
+                # cursor focuses → text types out) and avoids focusing a node
+                # that is still being re-parented mid-animation.
                 await asyncio.sleep(1.0)
 
                 # X's tweet composer has two overlapping booby-traps:
                 # 1. `editor.fill()` mutates the DOM but doesn't fire the
                 #    synthetic input events React listens to → Post button
-                #    stays aria-disabled forever.
-                # 2. `editor.click()` times out because X overlays a
-                #    transient `<div data-testid="mask">` from `<div id="layers">`
-                #    during the modal-open animation; pointer events get
-                #    intercepted by the mask, click retries indefinitely.
-                # `editor.focus()` goes through the DOM directly (no
-                # pointer-events check), and `page.keyboard.type` sends real
-                # keydown/keyup/input events that React's contenteditable
-                # picks up — bypassing both traps.
-                await editor.focus()
+                #    stays disabled forever.
+                # 2. `editor.click()` can time out because X overlays a
+                #    transient `<div data-testid="mask">` during the modal-open
+                #    animation and the mask intercepts pointer events.
+                # `focus()` goes through the DOM (no pointer-events check) and
+                # `page.keyboard.type` sends real keydown/keyup/input events
+                # that React's contenteditable picks up — bypassing both.
+                try:
+                    await editor.focus(timeout=3_000)
+                except Exception:  # noqa: BLE001
+                    # No focus() support on the node X rendered? Fall back to
+                    # a click (which itself falls back to an in-page click).
+                    await x_ui.click_element(editor)
                 await asyncio.sleep(random.uniform(0.5, 0.9))
                 if typing_mode == "paste":
                     await _paste_content(page, content)
                 else:
                     await _type_with_hashtag_parsing(page, content)
-                await asyncio.sleep(random.uniform(0.5, 1.0))  # let React debounce + state propagate
+                # let React debounce + state propagate
+                await asyncio.sleep(random.uniform(0.5, 1.0))
+
+                # Typing can land in the void when X swaps the editor for a new
+                # component. Confirm the text is actually in the box before
+                # touching media or the send button.
+                if not await _composer_has_text(page):
+                    return PostResult(
+                        ok=False,
+                        error=(
+                            "พิมพ์ข้อความลงช่องเขียนแล้ว แต่ X ไม่รับข้อความ · "
+                            "ช่อง editor อาจถูกเปลี่ยนโครงสร้าง — "
+                            "ลองสลับโหมดพิมพ์ หรือรัน scripts/diagnose_x.py"
+                        ),
+                    )
 
                 # Attach media via X's hidden composer file input. Done after
                 # typing so the visible sequence reads cleanly: text first,
@@ -706,17 +737,22 @@ async def _do_post(
                     if upload_err:
                         return PostResult(ok=False, error=upload_err)
 
-                # Wait for the post button to flip aria-disabled=false. We
-                # don't actually click it — just use it as a "content
-                # registered" gate, then dispatch via Cmd/Ctrl+Enter to dodge
-                # the same mask overlay that blocks editor.click(). 20s is
-                # generous for text-only; with media (esp. video) the button
-                # stays disabled until processing finishes, so allow longer.
-                button = page.locator(
-                    '[data-testid="tweetButton"]:not([aria-disabled="true"])'
-                ).first
+                # Wait for X to register the composed content. The send button
+                # flipping enabled is the cheapest reliable signal for that;
+                # 20s is generous for text-only, and media (esp. video) keeps
+                # it disabled until processing finishes.
                 button_timeout = 120_000 if media_paths else 20_000
-                await button.wait_for(timeout=button_timeout)
+                button = await x_ui.wait_for_post_ready(
+                    page, timeout_ms=button_timeout
+                )
+                if button is None and media_paths:
+                    return PostResult(
+                        ok=False,
+                        error=(
+                            "หา Post button ไม่เจอหลังแนบไฟล์ · "
+                            "X อาจประมวลผลไฟล์ไม่เสร็จ หรือเปลี่ยนปุ่มส่ง"
+                        ),
+                    )
 
                 # Each task posts as soon as its own prep is ready. We
                 # used to gate this on an asyncio.Barrier so all siblings
@@ -728,19 +764,34 @@ async def _do_post(
                 # which is closer to organic posting than a sub-second
                 # burst from N IPs.
                 url_before = page.url
-                await page.keyboard.press(_POST_HOTKEY)
+                # Keyboard shortcut first, real click second, in-page click
+                # last — see x_ui.send_composer.
+                send_mode = await x_ui.send_composer(page, button)
+                log.info("post: send attempted via %s", send_mode)
+                not_attempted = _send_not_attempted(send_mode, kind="post")
+                if not_attempted is not None:
+                    return not_attempted
 
                 # Poll for outcome up to ~20s. Success signals:
                 #   1. URL changed (X navigated away from compose = posted)
                 #   2. Editor gone / detached from DOM
-                #   3. contenteditable (tweetTextarea_0) inner_text is empty
+                #   3. composer inner_text is empty
+                #   4. X's "Your post was sent" toast
                 # Failure signal: explicit error toast/alert.
                 # We use inner_text() (not text_content()) because X's
                 # contenteditable keeps non-text DOM nodes even when visually
                 # empty; text_content() returns those, inner_text() doesn't.
                 for _ in range(40):
                     await asyncio.sleep(0.5)
-                    if await _dismiss_boost_popup(page):
+                    if await _check_for_sent(page):
+                        return PostResult(ok=True)
+                    if await _dismiss_boost_popup(page) and not (
+                        await x_ui.read_editor_text(page)
+                    ).strip():
+                        # The Premium sheet only appears after a *sent* reply,
+                        # and a dismissed overlay inside a live composer would
+                        # leave the text in place — so require the composer to
+                        # be empty before calling this a success.
                         return PostResult(ok=True)
                     err = await _check_for_error(page)
                     if err:
@@ -748,20 +799,8 @@ async def _do_post(
                     # URL change = X accepted the post and navigated away
                     if page.url != url_before:
                         return PostResult(ok=True)
-                    try:
-                        if not await editor.is_visible(timeout=100):
-                            return PostResult(ok=True)
-                    except Exception:  # noqa: BLE001
-                        # Editor detached from DOM — treat as success
+                    if not (await x_ui.read_editor_text(page)).strip():
                         return PostResult(ok=True)
-                    try:
-                        text = (
-                            await textarea.inner_text(timeout=100)
-                        ) or ""
-                        if text.strip() == "":
-                            return PostResult(ok=True)
-                    except Exception:  # noqa: BLE001
-                        pass
 
                 # 20s passed without a clear success or error signal. Final
                 # check: if the editor is STILL visible with the original
@@ -773,19 +812,7 @@ async def _do_post(
                     return PostResult(ok=False, error=final_err)
                 if page.url != url_before:
                     return PostResult(ok=True)
-                try:
-                    final_visible = await editor.is_visible(timeout=200)
-                except Exception:  # noqa: BLE001
-                    return PostResult(ok=True)
-                if not final_visible:
-                    return PostResult(ok=True)
-                try:
-                    final_text = (
-                        await textarea.inner_text(timeout=200)
-                    ) or ""
-                except Exception:  # noqa: BLE001
-                    return PostResult(ok=True)
-                if final_text.strip():
+                if (await x_ui.read_editor_text(page)).strip():
                     return PostResult(
                         ok=False,
                         error=(
@@ -806,42 +833,34 @@ async def _do_post(
         return PostResult(ok=False, error=str(e))
 
 
+async def _composer_has_text(page: Any, timeout_s: float = 4.0) -> bool:
+    """True once X's composer reports non-empty text. Used to catch typing
+    that silently landed nowhere after an editor swap."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    saw_unknown = False
+    while loop.time() < deadline:
+        text = (await x_ui.read_editor_text(page)).strip()
+        if text == "?":
+            saw_unknown = True  # unreadable but present; keep polling for a real read
+        elif text:
+            return True
+        await asyncio.sleep(0.25)
+    return saw_unknown
+
+
 async def _attach_media(page, paths: list[Path]) -> str | None:  # type: ignore[no-untyped-def]
     """Upload files via the composer's hidden <input type="file">. Returns
     None on success or an error string for the post log.
 
-    X uses a single fileInput inside the composer for both images and video.
-    Passing all paths in one setInputFiles call is the documented Playwright
-    pattern and avoids races between sequential picks. After the call the
-    button stays aria-disabled until X finishes server-side processing —
-    that's what the extended `button_timeout` upstream covers, so we just
-    do a short sanity wait here for the first thumbnail to show up.
+    The actual input lookup, upload and thumbnail wait live in
+    `x_ui.attach_files` so the reply and post flows can't drift apart when X
+    renames `fileInput` again.
     """
     missing = [p for p in paths if not p.is_file()]
     if missing:
         return f"ไฟล์แนบหาย: {', '.join(p.name for p in missing)}"
-
-    try:
-        file_input = page.locator('[data-testid="fileInput"]').first
-        await file_input.set_input_files([str(p) for p in paths])
-    except Exception as e:  # noqa: BLE001
-        log.exception("setInputFiles failed")
-        return f"แนบไฟล์ไม่สำเร็จ: {e}"
-
-    # Wait for X to acknowledge the upload — the attachments container is
-    # what the composer renders thumbnails into. If it never appears, the
-    # post would go out without media, which is a worse failure than just
-    # bailing out here.
-    try:
-        await page.locator('[data-testid="attachments"]').first.wait_for(
-            timeout=15_000
-        )
-    except Exception:  # noqa: BLE001
-        return (
-            "X ยังไม่ได้รับไฟล์แนบหลังจากรอ 15 วิ — "
-            "อาจเปลี่ยน layout หรือไฟล์ใหญ่เกิน"
-        )
-    return None
+    return await x_ui.attach_files(page, [str(p) for p in paths])
 
 
 async def _do_reply(
@@ -892,33 +911,19 @@ async def _do_reply(
             await asyncio.sleep(random.uniform(lo, hi) * pause_scale)
 
     try:
-        # Same testid as the home composer ('tweetTextarea_0') —
-        # X reuses the editor component for inline replies. There
-        # may be multiple matches when quote tweets nest, so
-        # .first picks the top-level reply box.
-        editor = page.locator(
-            '[data-testid="tweetTextarea_0"], '
-            '[data-testid="tweetTextarea_0RichTextInputContainer"]'
-        ).first
-        # Text checks read the contenteditable itself, not the container:
-        # the container also holds the placeholder ("Post your reply" /
-        # "โพสต์การตอบกลับของคุณ" / …), so its inner_text is never empty and
-        # an emptiness test on it is language-dependent. The contenteditable
-        # is "" once X clears it after a successful send, in every locale.
-        textarea = page.locator('[data-testid="tweetTextarea_0"]').first
         # Persistent page already parked on this post with an empty
         # composer (previous reply went to the same target)? Skip the
         # navigation entirely. Anything else (different target, user
         # navigated, X bounced us) goes through _open_status_page.
         on_target = False
         if f"/status/{target_tweet_id}" in page.url:
-            try:
-                on_target = (
-                    await textarea.is_visible(timeout=500)
-                    and not (await textarea.inner_text(timeout=500)).strip()
-                )
-            except Exception:  # noqa: BLE001
-                on_target = False
+            # Only skip navigation when a composer is actually mounted and
+            # empty — a page with no editor at all (still loading, or X
+            # swapped in a layout we don't recognise) must go through
+            # _open_status_page instead.
+            on_target = await x_ui.composer_present(page, 500) and not (
+                await x_ui.read_editor_text(page)
+            ).strip()
         if not on_target:
             nav_err = await _open_status_page(page, target_tweet_id)
             if nav_err is not None:
@@ -928,6 +933,24 @@ async def _do_reply(
         # people to see your reply?" Premium upsell, etc.) would sit on
         # top of the composer and swallow the click.
         await _dismiss_boost_popup(page)
+
+        # Resolve the reply editor against the *current* DOM. X reuses the
+        # same editor component as the home composer, but the testid can move
+        # between builds — x_ui tries the testid first and then the generic
+        # contenteditable shape. Text checks read the contenteditable, never
+        # the container: the container also holds the placeholder, so an
+        # emptiness test there is language-dependent.
+        editor = await x_ui.find_editor(page, timeout_ms=10_000)
+        if editor is None:
+            # The new xds reply composer mounts a beat late (and can be
+            # collapsed behind "Post your reply"), so give it one explicit
+            # chance before reporting a missing editor.
+            reply_err = await x_ui.open_reply_composer(page)
+            if reply_err:
+                return PostResult(ok=False, error=reply_err)
+            editor = await x_ui.find_editor(page, timeout_ms=5_000)
+        if editor is None:
+            return _NO_EDITOR_RESULT
 
         # Simulate reading the tweet before replying (human behavior)
         await pause(0.2, 1.2)
@@ -945,7 +968,20 @@ async def _do_reply(
             except Exception:  # noqa: BLE001
                 pass
 
-        await editor.click()
+        # A real click is the most human-looking focus path, but the
+        # composer's overlay mask can intercept it — fall back to focus()
+        # (DOM-level, no pointer-events check) and then to an in-page click.
+        clicked = False
+        try:
+            await editor.click(timeout=3_000)
+            clicked = True
+        except Exception:  # noqa: BLE001
+            clicked = False
+        if not clicked:
+            try:
+                await editor.focus(timeout=2_000)
+            except Exception:  # noqa: BLE001
+                await x_ui.click_element(editor)
         await pause(0.6, 1.4)  # pause before typing
         if typing_mode == "paste":
             await _paste_content(page, content)
@@ -953,24 +989,48 @@ async def _do_reply(
             await _type_with_hashtag_parsing(page, content)
         await pause(0.6, 1.5)  # review before send
 
+        if not await _composer_has_text(page):
+            return PostResult(
+                ok=False,
+                error=(
+                    "พิมพ์ reply แล้วแต่ X ไม่รับข้อความ · "
+                    "ช่อง editor อาจถูกเปลี่ยนโครงสร้าง — "
+                    "ลองสลับโหมดพิมพ์ หรือรัน scripts/diagnose_x.py"
+                ),
+            )
+
         if media_paths:
             upload_err = await _attach_media(page, media_paths)
             if upload_err:
                 return PostResult(ok=False, error=upload_err)
 
-        button = page.locator(
-            '[data-testid="tweetButtonInline"]:not([aria-disabled="true"]), '
-            '[data-testid="tweetButton"]:not([aria-disabled="true"])'
-        ).first
         button_timeout = 120_000 if media_paths else 5_000
-        await button.wait_for(timeout=button_timeout)
+        button = await x_ui.wait_for_post_ready(
+            page,
+            selectors=x_ui.REPLY_BUTTON_SELECTORS,
+            timeout_ms=button_timeout,
+        )
+        if button is None and media_paths:
+            return PostResult(
+                ok=False,
+                error=(
+                    "หา Post button ของ reply ไม่เจอหลังแนบไฟล์ · "
+                    "X อาจประมวลผลไฟล์ไม่เสร็จ หรือเปลี่ยนปุ่มส่ง"
+                ),
+            )
 
         url_before_reply = page.url
 
-        await page.keyboard.press(_POST_HOTKEY)
+        send_mode = await x_ui.send_composer(page, button)
+        log.info("reply: send attempted via %s", send_mode)
+        not_attempted = _send_not_attempted(send_mode, kind="reply")
+        if not_attempted is not None:
+            return not_attempted
 
         for _ in range(100):
             await asyncio.sleep(0.2)
+            if await _check_for_sent(page):
+                return await _reply_ok(page)
             if await _dismiss_boost_popup(page):
                 return await _reply_ok(page)
             err = await _check_for_error(page)
@@ -978,38 +1038,17 @@ async def _do_reply(
                 return PostResult(ok=False, error=err)
             if page.url != url_before_reply:
                 return await _reply_ok(page)
-            try:
-                if not await editor.is_visible(timeout=100):
-                    return await _reply_ok(page)
-            except Exception:  # noqa: BLE001
+            # inner_text() of the contenteditable is "" once X clears it
+            # after a successful send, in every locale.
+            if not (await x_ui.read_editor_text(page)).strip():
                 return await _reply_ok(page)
-            try:
-                text = (
-                    await textarea.inner_text(timeout=100)
-                ) or ""
-                if text.strip() == "":
-                    return await _reply_ok(page)
-            except Exception:  # noqa: BLE001
-                pass
 
         final_err = await _check_for_error(page)
         if final_err:
             return PostResult(ok=False, error=final_err)
         if page.url != url_before_reply:
             return await _reply_ok(page)
-        try:
-            final_visible = await editor.is_visible(timeout=200)
-        except Exception:  # noqa: BLE001
-            return await _reply_ok(page)
-        if not final_visible:
-            return await _reply_ok(page)
-        try:
-            final_text = (
-                await textarea.inner_text(timeout=200)
-            ) or ""
-        except Exception:  # noqa: BLE001
-            return await _reply_ok(page)
-        if final_text.strip():
+        if (await x_ui.read_editor_text(page)).strip():
             return PostResult(
                 ok=False,
                 error=(
@@ -1064,10 +1103,6 @@ async def _is_target_gone(page) -> bool:  # type: ignore[no-untyped-def]
     return False
 
 
-_STATUS_EDITOR_SEL = (
-    '[data-testid="tweetTextarea_0"], '
-    '[data-testid="tweetTextarea_0RichTextInputContainer"]'
-)
 # X's "this post is unavailable" stub (empty_state_header_text) and the
 # generic "Hmm... this page doesn't exist" route error (error-detail).
 _GONE_SEL = '[data-testid="empty_state_header_text"], [data-testid="error-detail"]'
@@ -1081,15 +1116,51 @@ _NO_EDITOR_RESULT = PostResult(
 )
 
 
-def _focal_sel(tweet_id: str) -> str:
-    """The focal tweet on a status page is the one article X marks
-    tabindex=-1 (parents above it and replies below are tabindex=0). Its
-    timestamp link carries the tweet id, so this only matches once the
-    *target* post is rendered — not a stale article from the previous
-    page."""
+def _send_not_attempted(mode: str, *, kind: str) -> PostResult | None:
+    """Fail fast when send_composer() reported that nothing was ever clicked.
+
+    ``send_composer`` returns ``click``/``hotkey`` (a real attempt),
+    ``hotkey-unconfirmed`` (hotkey pressed, outcome unknown) or one of the
+    no-attempt modes below. Without this mapping those modes fall through to
+    the 20s outcome poll, which then blames duplicate content — a misleading
+    diagnosis when the button never worked.
+    """
+    if mode in {"click", "hotkey", "hotkey-unconfirmed"}:
+        return None
+    what = "ตอบกลับ" if kind == "reply" else "โพสต์"
+    if mode == "not-ready":
+        return PostResult(
+            ok=False,
+            error=(
+                f"ปุ่ม {what} ยังกดไม่ได้ — X ไม่ยอมรับเนื้อหาในกล่องเขียน · "
+                "ลองโพสต์ใหม่ หรือสลับโหมดพิมพ์ / แนบไฟล์ใหม่"
+            ),
+        )
+    return PostResult(
+        ok=False,
+        error=(
+            f"กดปุ่ม {what} ไม่สำเร็จ (ปุ่มไม่ตอบสนอง) · "
+            "X อาจเปลี่ยนโครงสร้างปุ่ม — "
+            "รัน scripts/diagnose_x.py --type-check เพื่อตรวจ selector"
+        ),
+    )
+
+
+def _status_ready_sel(tweet_id: str) -> str:
+    """Anything that proves the status route for *this* tweet has rendered.
+
+    X's 2026 xds redesign dropped both ``article[data-testid="tweet"]`` and the
+    ``<time>`` wrapper inside a tweet's timestamp link, so the old "focal tweet"
+    anchor stopped matching on every status page — the reply flow waited 20s
+    and reported "no reply editor". What still survives is a plain anchor to the
+    tweet's own /status/<id> URL (timestamp + analytics links), plus the
+    composer being mounted. Waiting on *this* id keeps a stale composer from
+    the previous target from counting as ready.
+    """
     return (
-        f'article[data-testid="tweet"][tabindex="-1"] '
-        f'a[href*="/status/{tweet_id}"] time'
+        f'a[href*="/status/{tweet_id}"]'
+        f", {x_ui.EDITOR_COMBINED_SELECTOR}"
+        f", {_GONE_SEL}"
     )
 
 
@@ -1104,7 +1175,7 @@ async def _open_status_page(page: Any, tweet_id: str) -> PostResult | None:
     tweet cached) instead of a full reload that re-boots the whole app
     (~2-5s). Falls back to page.goto when the route change doesn't
     render the target within a few seconds."""
-    target_or_gone = page.locator(f"{_focal_sel(tweet_id)}, {_GONE_SEL}").first
+    ready = page.locator(_status_ready_sel(tweet_id)).first
     swapped = False
     if "://x.com/" in page.url or "://twitter.com/" in page.url:
         try:
@@ -1113,7 +1184,7 @@ async def _open_status_page(page: Any, tweet_id: str) -> PostResult | None:
                 " dispatchEvent(new PopStateEvent('popstate', {state: {}})); }",
                 f"/i/web/status/{tweet_id}",
             )
-            await target_or_gone.wait_for(timeout=5_000)
+            await ready.wait_for(timeout=6_000)
             swapped = True
         except Exception:  # noqa: BLE001
             swapped = False
@@ -1122,7 +1193,7 @@ async def _open_status_page(page: Any, tweet_id: str) -> PostResult | None:
             f"https://x.com/i/web/status/{tweet_id}", wait_until="commit"
         )
         try:
-            await target_or_gone.wait_for(timeout=20_000)
+            await ready.wait_for(timeout=20_000)
         except Exception:  # noqa: BLE001
             if await _is_target_gone(page):
                 return _GONE_RESULT
@@ -1141,12 +1212,14 @@ async def _open_status_page(page: Any, tweet_id: str) -> PostResult | None:
             )
     except Exception:  # noqa: BLE001
         pass
-    try:
-        await page.locator(_STATUS_EDITOR_SEL).first.wait_for(timeout=5_000)
-    except Exception:  # noqa: BLE001
+    # The route is there; now require the reply editor itself. Reusing
+    # open_reply_composer keeps one path for "mounts late" and "sits collapsed
+    # behind the Post-your-reply placeholder" instead of a third bespoke wait.
+    reply_err = await x_ui.open_reply_composer(page, timeout_ms=15_000)
+    if reply_err is not None:
         if await _is_target_gone(page):
             return _GONE_RESULT
-        return _NO_EDITOR_RESULT
+        return PostResult(ok=False, error=reply_err)
     return None
 
 
@@ -1190,15 +1263,18 @@ async def _dismiss_boost_popup(page: Any) -> bool:
         dialog = page.locator('[role="dialog"], [data-testid="sheetDialog"]').first
         if not await dialog.is_visible(timeout=100):
             return False
+        # The composer itself is a dialog — never dismiss it.
+        if await dialog.locator(x_ui.EDITOR_COMBINED_SELECTOR).count():
+            return False
+        text = (await dialog.inner_text(timeout=200)) or ""
+        if not _BOOST_DIALOG_RE.search(text):
+            return False
         later = dialog.locator('button, [role="button"]').filter(
             has_text=_LATER_BUTTON_RE
         ).first
         if await later.is_visible(timeout=100):
             await later.click(timeout=1_000)
             return True
-        text = (await dialog.inner_text(timeout=200)) or ""
-        if not _BOOST_DIALOG_RE.search(text):
-            return False
         close = dialog.locator(
             '[data-testid="app-bar-close"], [aria-label="Close"], [aria-label="ปิด"]'
         ).first
@@ -1229,13 +1305,24 @@ async def _check_for_error(page) -> str | None:  # type: ignore[no-untyped-def]
         "failed to",
         "could not",
         "couldn't",
+        "can't send",
+        "cannot send",
+        "not sent",
+        "something went wrong",
+        "went wrong",
         "try again",
         "too many",
+        "limit reached",
+        "daily limit",
         "unable to",
         "ผิดพลาด",
         "ล้มเหลว",
         "ลองอีกครั้ง",
         "ส่งซ้ำ",
+        "ส่งไม่สำเร็จ",
+        "ไม่สามารถ",
+        "ถูกจำกัด",
+        "เกินขีดจำกัด",
     )
     for sel in candidates:
         try:
@@ -1249,3 +1336,31 @@ async def _check_for_error(page) -> str | None:  # type: ignore[no-untyped-def]
         except Exception:  # noqa: BLE001
             continue
     return None
+
+
+# X confirms a successful send with a toast ("Your post was sent." / "View").
+# Treating it as a success signal shortens the wait and — more importantly —
+# detects the case where the composer stays open after the send.
+_SENT_TOAST_RE = re.compile(
+    r"your (?:post|reply|tweet) (?:was|has been) sent|"
+    r"(?:post|reply|tweet) sent|"
+    r"โพสต์(?:ของคุณ)?แล้ว|ส่ง(?:โพสต์|การตอบกลับ)?แล้ว|"
+    r"投稿しました|ポストしました",
+    re.IGNORECASE,
+)
+
+
+async def _check_for_sent(page) -> bool:  # type: ignore[no-untyped-def]
+    """True when X is showing its "sent" confirmation toast."""
+    for sel in ('[data-testid="toast"]', '[role="status"]'):
+        try:
+            loc = page.locator(sel).first
+            if not await loc.is_visible(timeout=100):
+                continue
+            text = (await loc.inner_text(timeout=200)) or ""
+            if _SENT_TOAST_RE.search(text):
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+

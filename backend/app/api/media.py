@@ -13,9 +13,9 @@ from app.api.deps import get_current_operator
 from app.db.database import get_db
 from app.db.models import MediaAsset, Operator, Prompt
 from app.services.media import (
+    _MEDIA_TOKEN,
     MediaError,
     delete_file,
-    extract_media_tokens,
     media_path,
     save_upload_stream,
 )
@@ -140,13 +140,12 @@ def _prompt_using_media(db: Session, operator_id: int, media_id: int) -> str | N
         select(Prompt).where(Prompt.operator_id == operator_id)
     ).all()
     for p in prompts:
-        if p.mode != "manual":
+        if not (
+            p.mode == "manual"
+            or (p.mode == "reply" and p.reply_source == "manual")
+        ):
             continue
-        # Cheap pre-filter so we don't tokenize every body unnecessarily.
-        marker = f"[media:{media_id}]"
-        if marker in (p.body or ""):
-            for part in (p.body or "").split("\n---\n"):
-                _, ids = extract_media_tokens(part)
-                if media_id in ids:
-                    return p.name
+        for val in _MEDIA_TOKEN.findall(p.body or ""):
+            if str(media_id) in val.split("|"):
+                return p.name
     return None

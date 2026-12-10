@@ -9,10 +9,12 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from playwright.async_api import Page, async_playwright
+from sqlalchemy import func, select
 
 from app.core.crypto import get_crypto
 from app.db.database import SessionLocal
 from app.db.models import XAccount
+from app.services import x_ui
 
 log = logging.getLogger(__name__)
 
@@ -126,8 +128,15 @@ class LoginManager:
                         except Exception:
                             url = ""
                         if "/home" in url:
-                            success = True
-                            break
+                            # "/home" alone is not proof of a session: the
+                            # logged-out landing page lives there too and its
+                            # URL is identical. Ask for a real auth marker
+                            # before saving cookies, otherwise a failed login
+                            # stores a dead session and posting fails later
+                            # with a confusing error.
+                            if await x_ui.wait_for_logged_in(page, 4_000):
+                                success = True
+                                break
                         await asyncio.sleep(0.5)
 
                     if not success:
@@ -151,19 +160,8 @@ class LoginManager:
             task.error = str(e)
 
     async def _extract_handle(self, page: Page) -> str | None:
-        try:
-            await page.wait_for_selector(
-                '[data-testid="AppTabBar_Profile_Link"]', timeout=10_000
-            )
-            href = await page.get_attribute(
-                '[data-testid="AppTabBar_Profile_Link"]', "href"
-            )
-            if href and href.startswith("/"):
-                handle = href.lstrip("/").split("/")[0]
-                return f"@{handle}"
-        except Exception:  # noqa: BLE001
-            pass
-        return None
+        """Pull the logged-in handle out of the page (shared x_ui logic)."""
+        return await x_ui.detect_handle(page)
 
     def _save_account(
         self, task: LoginTask, handle: str | None, state_json: str
@@ -171,14 +169,30 @@ class LoginManager:
         crypto = get_crypto()
         with SessionLocal() as db:
             final_handle = handle or f"@unknown_{task.task_id[:8]}"
-            acc = XAccount(
-                operator_id=task.operator_id,
-                handle=final_handle,
-                proxy_id=task.proxy_id,
-                storage_state_enc=crypto.encrypt_str(state_json),
-                status="active",
-            )
-            db.add(acc)
+            acc = None
+            if handle:
+                # Re-login of a known account: refresh its session instead
+                # of creating a duplicate row.
+                acc = db.scalars(
+                    select(XAccount).where(
+                        XAccount.operator_id == task.operator_id,
+                        func.lower(XAccount.handle) == handle.lower(),
+                    )
+                ).first()
+            if acc is not None:
+                acc.storage_state_enc = crypto.encrypt_str(state_json)
+                acc.status = "active"
+                if task.proxy_id is not None:
+                    acc.proxy_id = task.proxy_id
+            else:
+                acc = XAccount(
+                    operator_id=task.operator_id,
+                    handle=final_handle,
+                    proxy_id=task.proxy_id,
+                    storage_state_enc=crypto.encrypt_str(state_json),
+                    status="active",
+                )
+                db.add(acc)
             db.commit()
             db.refresh(acc)
             task.handle = final_handle

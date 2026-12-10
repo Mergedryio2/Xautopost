@@ -53,13 +53,16 @@ function sidecarLaunch(): SidecarLaunch {
     }
   }
 
-  // Dev: venv python
-  const venvPython =
+  // Dev: venv python — backend/.venv first, then a repo-root .venv
+  const venvBin =
     process.platform === 'win32'
-      ? join(backendDir(), '.venv', 'Scripts', 'python.exe')
-      : join(backendDir(), '.venv', 'bin', 'python')
-  if (existsSync(venvPython)) {
-    return { exe: venvPython, args: ['-m', 'app.main'] }
+      ? ['Scripts', 'python.exe']
+      : ['bin', 'python']
+  for (const dir of [backendDir(), join(backendDir(), '..')]) {
+    const venvPython = join(dir, '.venv', ...venvBin)
+    if (existsSync(venvPython)) {
+      return { exe: venvPython, args: ['-m', 'app.main'] }
+    }
   }
 
   // Dev: PATH python
@@ -96,6 +99,10 @@ async function startPythonSidecar(): Promise<void> {
     console.log(`[py] exited code=${code} signal=${signal}`)
     pythonProc = null
   })
+  pythonProc.on('error', (err) => {
+    console.error('[py] spawn error:', err)
+    pythonProc = null
+  })
 
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(
@@ -113,6 +120,10 @@ async function startPythonSidecar(): Promise<void> {
     pythonProc?.on('exit', () => {
       clearTimeout(timeout)
       reject(new Error('python sidecar exited before ready'))
+    })
+    pythonProc?.on('error', (err) => {
+      clearTimeout(timeout)
+      reject(err)
     })
   })
 }
@@ -139,7 +150,7 @@ function createWindow(): void {
 
   win.on('ready-to-show', () => win.show())
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+    if (url.startsWith('https://')) shell.openExternal(url)
     return { action: 'deny' }
   })
 
@@ -170,7 +181,6 @@ app.whenReady().then(async () => {
 })
 
 app.on('window-all-closed', () => {
-  killPythonSidecar()
   if (process.platform !== 'darwin') app.quit()
 })
 
