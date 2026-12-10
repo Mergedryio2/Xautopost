@@ -440,6 +440,23 @@ async def open_reply_composer(page: Any, *, timeout_ms: int = 15_000) -> str | N
     except Exception:  # noqa: BLE001
         pass
 
+    if await find_editor(page, timeout_ms=min(timeout_ms, 5_000)) is not None:
+        return None
+
+    # Narrow (tiled) windows get X's mobile layout: there is no inline reply
+    # box at all, only a floating "ตอบกลับ"/"Reply" button that opens
+    # /compose/post?in_reply_to=<id>. Its accessible name is exactly the send
+    # label, unlike the action-bar icon ("0 การตอบกลับ. ตอบกลับ").
+    try:
+        fab = page.get_by_role("button", name=_SEND_LABEL_RE)
+        for i in range(min(await fab.count(), 6)):
+            cand = fab.nth(i)
+            if await _visible(cand, 150):
+                await click_element(cand)
+                break
+    except Exception:  # noqa: BLE001
+        pass
+
     if await find_editor(page, timeout_ms=timeout_ms) is not None:
         return None
     if await is_login_wall(page):
