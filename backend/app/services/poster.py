@@ -766,10 +766,12 @@ async def _do_post(
                 url_before = page.url
                 # Keyboard shortcut first, real click second, in-page click
                 # last — see x_ui.send_composer.
+                holder, unsub = _watch_create_tweet(page)
                 send_mode = await x_ui.send_composer(page, button)
                 log.info("post: send attempted via %s", send_mode)
                 not_attempted = _send_not_attempted(send_mode, kind="post")
                 if not_attempted is not None:
+                    unsub()
                     return not_attempted
 
                 # Poll for outcome up to ~20s. Success signals:
@@ -781,48 +783,59 @@ async def _do_post(
                 # We use inner_text() (not text_content()) because X's
                 # contenteditable keeps non-text DOM nodes even when visually
                 # empty; text_content() returns those, inner_text() doesn't.
-                for _ in range(40):
-                    await asyncio.sleep(0.5)
-                    if await _check_for_sent(page):
+                try:
+                    for _ in range(40):
+                        await asyncio.sleep(0.5)
+                        if holder.get("error"):
+                            return PostResult(ok=False, error=holder["error"])
+                        if holder.get("ok"):
+                            return PostResult(ok=True)
+                        if await _check_for_sent(page):
+                            return PostResult(ok=True)
+                        if await _dismiss_boost_popup(page) and not (
+                            await x_ui.read_editor_text(page)
+                        ).strip():
+                            # The Premium sheet only appears after a *sent* reply,
+                            # and a dismissed overlay inside a live composer would
+                            # leave the text in place — so require the composer to
+                            # be empty before calling this a success.
+                            return PostResult(ok=True)
+                        err = await _check_for_error(page)
+                        if err:
+                            return PostResult(ok=False, error=err)
+                        # URL change = X accepted the post and navigated away
+                        if page.url != url_before:
+                            return PostResult(ok=True)
+                        if not (await x_ui.read_editor_text(page)).strip():
+                            return PostResult(ok=True)
+
+                    # 20s passed without a clear success or error signal. Final
+                    # check: if the editor is STILL visible with the original
+                    # content in it, the post almost certainly didn't go through
+                    # (X commonly drops duplicate-content posts silently, or shows
+                    # a hidden/late error toast that didn't match our keyword list).
+                    if holder.get("error"):
+                        return PostResult(ok=False, error=holder["error"])
+                    if holder.get("ok"):
                         return PostResult(ok=True)
-                    if await _dismiss_boost_popup(page) and not (
-                        await x_ui.read_editor_text(page)
-                    ).strip():
-                        # The Premium sheet only appears after a *sent* reply,
-                        # and a dismissed overlay inside a live composer would
-                        # leave the text in place — so require the composer to
-                        # be empty before calling this a success.
-                        return PostResult(ok=True)
-                    err = await _check_for_error(page)
-                    if err:
-                        return PostResult(ok=False, error=err)
-                    # URL change = X accepted the post and navigated away
+                    final_err = await _check_for_error(page)
+                    if final_err:
+                        return PostResult(ok=False, error=final_err)
                     if page.url != url_before:
                         return PostResult(ok=True)
-                    if not (await x_ui.read_editor_text(page)).strip():
-                        return PostResult(ok=True)
-
-                # 20s passed without a clear success or error signal. Final
-                # check: if the editor is STILL visible with the original
-                # content in it, the post almost certainly didn't go through
-                # (X commonly drops duplicate-content posts silently, or shows
-                # a hidden/late error toast that didn't match our keyword list).
-                final_err = await _check_for_error(page)
-                if final_err:
-                    return PostResult(ok=False, error=final_err)
-                if page.url != url_before:
+                    if (await x_ui.read_editor_text(page)).strip():
+                        return PostResult(
+                            ok=False,
+                            error=(
+                                "X ไม่ได้รับโพสต์ (กล่องเขียนยังมีเนื้อหาเดิม) · "
+                                "อาจเป็นเนื้อหาซ้ำที่ X เคยรับไปแล้ว, "
+                                "ติด rate limit ชั่วคราว, "
+                                "หรือบัญชีถูกจำกัด"
+                            ),
+                        )
                     return PostResult(ok=True)
-                if (await x_ui.read_editor_text(page)).strip():
-                    return PostResult(
-                        ok=False,
-                        error=(
-                            "X ไม่ได้รับโพสต์ (กล่องเขียนยังมีเนื้อหาเดิม) · "
-                            "อาจเป็นเนื้อหาซ้ำที่ X เคยรับไปแล้ว, "
-                            "ติด rate limit ชั่วคราว, "
-                            "หรือบัญชีถูกจำกัด"
-                        ),
-                    )
-                return PostResult(ok=True)
+                finally:
+                    unsub()
             finally:
                 try:
                     await browser.close()
@@ -1021,42 +1034,54 @@ async def _do_reply(
 
         url_before_reply = page.url
 
-        send_mode = await x_ui.send_composer(page, button)
-        log.info("reply: send attempted via %s", send_mode)
-        not_attempted = _send_not_attempted(send_mode, kind="reply")
-        if not_attempted is not None:
-            return not_attempted
+        holder, unsub = _watch_create_tweet(page)
+        try:
+            send_mode = await x_ui.send_composer(page, button)
+            log.info("reply: send attempted via %s", send_mode)
+            not_attempted = _send_not_attempted(send_mode, kind="reply")
+            if not_attempted is not None:
+                return not_attempted
 
-        for _ in range(100):
-            await asyncio.sleep(0.2)
-            if await _check_for_sent(page):
+            for _ in range(100):
+                await asyncio.sleep(0.2)
+                if holder.get("error"):
+                    return PostResult(ok=False, error=holder["error"])
+                if holder.get("ok"):
+                    return await _reply_ok(page)
+                if await _check_for_sent(page):
+                    return await _reply_ok(page)
+                if await _dismiss_boost_popup(page):
+                    return await _reply_ok(page)
+                err = await _check_for_error(page)
+                if err:
+                    return PostResult(ok=False, error=err)
+                if page.url != url_before_reply:
+                    return await _reply_ok(page)
+                # inner_text() of the contenteditable is "" once X clears it
+                # after a successful send, in every locale.
+                if not (await x_ui.read_editor_text(page)).strip():
+                    return await _reply_ok(page)
+
+            if holder.get("error"):
+                return PostResult(ok=False, error=holder["error"])
+            if holder.get("ok"):
                 return await _reply_ok(page)
-            if await _dismiss_boost_popup(page):
-                return await _reply_ok(page)
-            err = await _check_for_error(page)
-            if err:
-                return PostResult(ok=False, error=err)
+            final_err = await _check_for_error(page)
+            if final_err:
+                return PostResult(ok=False, error=final_err)
             if page.url != url_before_reply:
                 return await _reply_ok(page)
-            # inner_text() of the contenteditable is "" once X clears it
-            # after a successful send, in every locale.
-            if not (await x_ui.read_editor_text(page)).strip():
-                return await _reply_ok(page)
-
-        final_err = await _check_for_error(page)
-        if final_err:
-            return PostResult(ok=False, error=final_err)
-        if page.url != url_before_reply:
+            if (await x_ui.read_editor_text(page)).strip():
+                return PostResult(
+                    ok=False,
+                    error=(
+                        "X ไม่ได้รับ reply (กล่องเขียนยังมีเนื้อหาเดิม) · "
+                        "อาจเป็นเนื้อหาซ้ำ, ติด rate limit, หรือบัญชีถูกจำกัด"
+                    ),
+                )
             return await _reply_ok(page)
-        if (await x_ui.read_editor_text(page)).strip():
-            return PostResult(
-                ok=False,
-                error=(
-                    "X ไม่ได้รับ reply (กล่องเขียนยังมีเนื้อหาเดิม) · "
-                    "อาจเป็นเนื้อหาซ้ำ, ติด rate limit, หรือบัญชีถูกจำกัด"
-                ),
-            )
-        return await _reply_ok(page)
+        finally:
+            unsub()
     except Exception as e:  # noqa: BLE001
         log.exception("_do_reply failed")
         # Unknown Playwright state — drop the browser so the next reply
@@ -1286,6 +1311,57 @@ async def _dismiss_boost_popup(page: Any) -> bool:
     except Exception:  # noqa: BLE001
         pass
     return False
+
+
+def _x_error_text(code: int | None, message: str, status: int) -> str:
+    if code == 226:
+        return "X สงสัยว่าเป็นบอท (code 226) — พักบัญชีนี้สักพัก และลดความถี่โพสต์ / จำนวนบัญชีที่รันพร้อมกัน"
+    if code == 344:
+        return "บัญชีนี้โพสต์ครบลิมิตรายวันของ X แล้ว (code 344)"
+    if code == 187:
+        return "ข้อความซ้ำกับที่เคยโพสต์ (code 187)"
+    if code in (185, 88):
+        return f"ติด rate limit ของ X (code {code}) — รอสักพักแล้วลองใหม่"
+    if code in (64, 326):
+        return f"บัญชีถูกล็อก/ระงับ (code {code}) — เข้าไปปลดล็อกในเว็บ X"
+    return f"X ปฏิเสธการโพสต์ (code {code}, HTTP {status}): {message[:120]}"
+
+
+def _watch_create_tweet(page):  # type: ignore[no-untyped-def]
+    """Capture X's CreateTweet outcome. Returns (holder, unsubscribe)."""
+    holder: dict = {}
+
+    async def _read(resp) -> None:  # type: ignore[no-untyped-def]
+        try:
+            data = await resp.json()
+            d = data.get("data") or {}
+            errs = data.get("errors")
+            if errs or resp.status >= 400:
+                e0 = (errs or [{}])[0]
+                holder["error"] = _x_error_text(
+                    e0.get("code"), str(e0.get("message") or ""), resp.status
+                )
+                log.warning("CreateTweet rejected: %s", holder["error"])
+            elif (d.get("create_tweet") or d.get("notetweet_create") or {}).get(
+                "tweet_results", {}
+            ).get("result"):
+                holder["ok"] = True
+        except Exception:  # noqa: BLE001
+            pass
+
+    def handler(resp) -> None:  # type: ignore[no-untyped-def]
+        if "/CreateTweet" in resp.url or "/CreateNoteTweet" in resp.url:
+            asyncio.ensure_future(_read(resp))
+
+    page.on("response", handler)
+
+    def unsub() -> None:
+        try:
+            page.remove_listener("response", handler)
+        except Exception:  # noqa: BLE001
+            pass
+
+    return holder, unsub
 
 
 async def _check_for_error(page) -> str | None:  # type: ignore[no-untyped-def]

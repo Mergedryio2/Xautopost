@@ -181,7 +181,13 @@ _SEND_LABEL_RE = re.compile(
     r"โพสต์|โพสท์|โพส|ทวีต|ตอบกลับ|ตอบ|"
     r"投稿|ポスト|返信|"
     r"publicar|postar|responder|publier|répondre|posten|antworten|"
-    r"veröffentlichen|enviar|responder)$",
+    r"veröffentlichen|enviar|responder|"
+    r"posting|posting semua|balas|balas semua|hantar|"
+    r"đăng|đăng tất cả|trả lời|"
+    r"게시하기|게시|답글|답글 달기|"
+    r"发帖|发布|回复|發佈|發文|回覆|全部发布|"
+    r"i-post|tumugon|gönder|yanıtla|pubblica|rispondi|"
+    r"опубликовать|ответить|نشر|رد|पोस्ट करें|जवाब दें)$",
     re.IGNORECASE,
 )
 
@@ -417,7 +423,8 @@ async def composer_present(page: Any, timeout_ms: int = 300) -> bool:
 
 # Placeholder X shows on the collapsed inline reply box ("Post your reply").
 _REPLY_PLACEHOLDER_RE = re.compile(
-    r"post your reply|โพสต์คำตอบ|เขียนคำตอบ|reply to", re.IGNORECASE
+    r"^\s*(?:post your reply|โพสต์คำตอบ|โพสต์การตอบกลับ|เขียนคำตอบ|posting balasan)",
+    re.IGNORECASE
 )
 
 
@@ -642,6 +649,19 @@ async def find_post_button(
     if scoped is not None:
         return scoped
     if root is not page:
+        # Language-independent xds primary button; scoped because page-wide it matches "Follow".
+        loc = root.locator('button[data-slot="xds-button"].bg-btn-primary')
+        try:
+            n = await loc.count()
+        except Exception:  # noqa: BLE001
+            n = 0
+        vis = [loc.nth(i) for i in range(min(n, 6))]
+        vis = [c for c in vis if await _visible(c, 150)]
+        for c in vis:
+            if await _enabled(c):
+                return c
+        if vis:
+            return vis[0]
         return await _first_enabled_button(page, selectors)
     return None
 
